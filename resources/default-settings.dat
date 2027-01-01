@@ -1,0 +1,9 @@
+businessName=Invento Store
+businessAddress=Addis Ababa, Ethiopia
+businessPhone=+251-911-000000
+currency=ETB
+taxRatePct=0
+defaultMinStock=5
+defaultReorderTarget=15
+monthlyFixedCostCents=0
+autoSave=1

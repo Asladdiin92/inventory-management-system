@@ -1,0 +1,195 @@
+name: Windows Release
+
+on:
+  push:
+    tags:
+      - 'v*'
+  workflow_dispatch:
+    inputs:
+      version:
+        description: 'Release version (e.g. 1.0.0)'
+        required: true
+        default: '1.0.0'
+
+permissions:
+  contents: write
+
+jobs:
+  build-and-release:
+    runs-on: windows-latest
+
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@v4
+
+      - name: Resolve version & release channel
+        id: ver
+        shell: pwsh
+        run: |
+          if ("${{ github.event_name }}" -eq "workflow_dispatch") {
+            $tag = "v${{ inputs.version }}"
+          } else {
+            $tag = "${{ github.ref_name }}"
+          }
+          $version = $tag.TrimStart('v')
+          $isPrerelease = $version -match '-'
+          echo "tag=$tag" >> $env:GITHUB_OUTPUT
+          echo "version=$version" >> $env:GITHUB_OUTPUT
+          echo "prerelease=$isPrerelease" >> $env:GITHUB_OUTPUT
+          Write-Host "Building $tag (version=$version, prerelease=$isPrerelease)"
+
+      - name: Set up MSYS2 UCRT64 toolchain
+        uses: msys2/setup-msys2@v2
+        with:
+          msystem: UCRT64
+          update: false
+          install: >-
+            mingw-w64-ucrt-x86_64-gcc
+            mingw-w64-ucrt-x86_64-cmake
+            mingw-w64-ucrt-x86_64-ninja
+
+      - name: Configure CMake (Release)
+        shell: msys2 {0}
+        run: >-
+          cmake -B build -G Ninja
+          -DCMAKE_BUILD_TYPE=Release
+          -DAPP_VERSION="${{ steps.ver.outputs.version }}"
+
+      - name: Build CLI, Desktop GUI, and Tests
+        shell: msys2 {0}
+        run: cmake --build build
+
+      - name: Run automated business-logic tests
+        shell: msys2 {0}
+        run: ./build/inventory_tests.exe
+
+      - name: Stage Installer & Portable files
+        shell: pwsh
+        run: |
+          $instDir = "staging\installer"
+          $portDir = "staging\portable\Inventory-Management-System"
+          New-Item -ItemType Directory -Force -Path $instDir, $portDir, "dist" | Out-Null
+
+          $commonFiles = @(
+            @{ Src = "build\inventory-gui.exe"; Dst = "inventory-gui.exe" },
+            @{ Src = "build\inventory.exe";     Dst = "inventory.exe" },
+            @{ Src = "resources\app.ico";       Dst = "app.ico" },
+            @{ Src = "resources\default-settings.dat"; Dst = "default-settings.dat" },
+            @{ Src = "README.md";               Dst = "README.md" },
+            @{ Src = "docs\USER_GUIDE.md";      Dst = "USER_GUIDE.md" }
+          )
+          foreach ($f in $commonFiles) {
+            Copy-Item $f.Src (Join-Path $instDir $f.Dst) -Force
+            Copy-Item $f.Src (Join-Path $portDir $f.Dst) -Force
+          }
+
+          # Enable self-contained portable data/ directory inside the zip archive
+          Set-Content -Path (Join-Path $portDir "portable.flag") -Value "portable=1" -Encoding ascii
+
+      - name: Bundle any non-system MinGW runtime DLLs (safety check)
+        shell: msys2 {0}
+        run: |
+          for exe in build/inventory-gui.exe build/inventory.exe; do
+            ldd "$exe" | awk '/\/ucrt64\/bin\// { print $3 }' | sort -u | while read -r dll; do
+              cp -u "$dll" staging/installer/
+              cp -u "$dll" staging/portable/Inventory-Management-System/
+            done
+          done
+
+      - name: Ensure Inno Setup is installed
+        shell: pwsh
+        run: |
+          $iscc = Get-Command iscc -ErrorAction SilentlyContinue
+          if (-not $iscc -and (Test-Path "${env:ProgramFiles(x86)}\Inno Setup 6\ISCC.exe")) {
+            Add-Content -Path $env:GITHUB_PATH -Value "${env:ProgramFiles(x86)}\Inno Setup 6"
+          } elseif (-not $iscc) {
+            choco install innosetup -y --no-progress
+            Add-Content -Path $env:GITHUB_PATH -Value "${env:ProgramFiles(x86)}\Inno Setup 6"
+          }
+
+      - name: Optional Windows Code Signing (when certificate secrets are configured)
+        id: sign
+        shell: pwsh
+        env:
+          CERT_B64: ${{ secrets.WINDOWS_CERT_PFX_BASE64 }}
+          CERT_PASS: ${{ secrets.WINDOWS_CERT_PASSWORD }}
+        run: |
+          if ([string]::IsNullOrWhiteSpace($env:CERT_B64)) {
+            Write-Host "No code-signing certificate secret configured; building unsigned release."
+            echo "enabled=false" >> $env:GITHUB_OUTPUT
+          } else {
+            $certPath = Join-Path $env:RUNNER_TEMP "codesign.pfx"
+            [IO.File]::WriteAllBytes($certPath, [Convert]::FromBase64String($env:CERT_B64))
+            $signtool = Get-ChildItem "C:\Program Files (x86)\Windows Kits\10\bin" -Filter "signtool.exe" -Recurse |
+                        Where-Object { $_.FullName -match 'x64' } | Select-Object -First 1
+            if ($signtool) {
+              & $signtool.FullName sign /f $certPath /p $env:CERT_PASS /fd SHA256 /tr http://timestamp.digicert.com /td SHA256 `
+                staging\installer\inventory-gui.exe staging\installer\inventory.exe `
+                staging\portable\Inventory-Management-System\inventory-gui.exe staging\portable\Inventory-Management-System\inventory.exe
+              echo "enabled=true" >> $env:GITHUB_OUTPUT
+              echo "signtool=$($signtool.FullName)" >> $env:GITHUB_OUTPUT
+            } else {
+              Write-Warning "signtool.exe not found; continuing unsigned."
+              echo "enabled=false" >> $env:GITHUB_OUTPUT
+            }
+          }
+
+      - name: Build Inno Setup Windows Installer
+        shell: pwsh
+        env:
+          CERT_PASS: ${{ secrets.WINDOWS_CERT_PASSWORD }}
+        run: |
+          $ver = "${{ steps.ver.outputs.version }}"
+          iscc "/DAppVersion=$ver" "/DStageDir=..\staging\installer" "/DOutputDir=..\dist" installer\setup.iss
+          if ("${{ steps.sign.outputs.enabled }}" -eq "true") {
+            $certPath = Join-Path $env:RUNNER_TEMP "codesign.pfx"
+            & "${{ steps.sign.outputs.signtool }}" sign /f $certPath /p $env:CERT_PASS /fd SHA256 /tr http://timestamp.digicert.com /td SHA256 `
+              "dist\Inventory-Management-Setup-v$ver.exe"
+          }
+
+      - name: Build Portable ZIP Archive
+        shell: pwsh
+        run: |
+          $ver = "${{ steps.ver.outputs.version }}"
+          $zipPath = "dist\Inventory-Management-Portable-v$ver.zip"
+          Compress-Archive -Path "staging\portable\Inventory-Management-System" -DestinationPath $zipPath -Force
+
+      - name: Generate SHA256SUMS.txt
+        shell: pwsh
+        run: |
+          $lines = @()
+          foreach ($file in (Get-ChildItem dist\* | Sort-Object Name)) {
+            $hash = (Get-FileHash -Path $file.FullName -Algorithm SHA256).Hash.ToLower()
+            $lines += "$hash  $($file.Name)"
+          }
+          $lines | Out-File -FilePath "dist\SHA256SUMS.txt" -Encoding ascii
+          Get-Content "dist\SHA256SUMS.txt"
+
+      - name: Upload workflow build artifacts
+        uses: actions/upload-artifact@v4
+        with:
+          name: Inventory-Management-${{ steps.ver.outputs.tag }}
+          path: dist/*
+
+      - name: Publish GitHub Release
+        if: startsWith(github.ref, 'refs/tags/v') || github.event_name == 'workflow_dispatch'
+        uses: softprops/action-gh-release@v2
+        with:
+          tag_name: ${{ steps.ver.outputs.tag }}
+          name: Inventory Management System ${{ steps.ver.outputs.tag }}
+          prerelease: ${{ steps.ver.outputs.prerelease }}
+          generate_release_notes: true
+          files: |
+            dist/Inventory-Management-Setup-v${{ steps.ver.outputs.version }}.exe
+            dist/Inventory-Management-Portable-v${{ steps.ver.outputs.version }}.zip
+            dist/SHA256SUMS.txt
+          body: |
+            ## Downloads
+            - **Windows Installer (Recommended):** `Inventory-Management-Setup-v${{ steps.ver.outputs.version }}.exe`
+            - **Portable Archive (No Installation):** `Inventory-Management-Portable-v${{ steps.ver.outputs.version }}.zip`
+            - **Checksums:** `SHA256SUMS.txt`
+
+            ### Data Safety
+            - **Installed version** stores business records safely in `%LOCALAPPDATA%\InventoStore\` (preserved across upgrades and uninstalls, with automatic pre-upgrade backups).
+            - **Portable version** stores records inside its local `data\` folder.
+            - Default admin login on first run: `admin` / `admin123` (change in **Admin & Data → Users & Roles**).
